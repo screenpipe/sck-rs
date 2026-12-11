@@ -1,3 +1,6 @@
+// screenpipe — AI that knows everything you've seen, said, or heard
+// https://screenpipe.com
+
 //! Persistent SCStream manager — reuses a single stream per monitor.
 //!
 //! Instead of creating/destroying ScreenCaptureKit objects on every capture,
@@ -26,15 +29,91 @@ use tracing::{debug, info, warn};
 use crate::capture::{await_sck_callback, get_shareable_content, safe_image_buf_to_rgba};
 use crate::error::{XCapError, XCapResult};
 
+const SCREENSHOT_STREAM_FPS: i32 = 2;
+// One stream interval plus a little slack for delivery/conversion. A static
+// or stuck stream can fall back to a one-shot without returning old pixels.
+const FRESH_FRAME_WAIT: Duration = Duration::from_millis(650);
+
+struct LatchedFrame {
+    image: RgbaImage,
+    display_time: Option<u64>,
+}
+
+#[derive(Default)]
+struct FrameLatch {
+    latest: Mutex<Option<LatchedFrame>>,
+    notify: tokio::sync::Notify,
+}
+
+impl FrameLatch {
+    fn publish(&self, image: RgbaImage, display_time: Option<u64>) {
+        if let Ok(mut latest) = self.latest.lock() {
+            *latest = Some(LatchedFrame {
+                image,
+                display_time,
+            });
+        }
+        self.notify.notify_waiters();
+    }
+
+    fn image(&self, displayed_after: Option<u64>) -> Option<RgbaImage> {
+        let latest = self.latest.lock().ok()?;
+        let frame = latest.as_ref()?;
+        if displayed_after.is_some_and(|after| !frame.display_time.is_some_and(|time| time > after))
+        {
+            return None;
+        }
+        Some(frame.image.clone())
+    }
+
+    async fn wait(&self, displayed_after: Option<u64>) -> XCapResult<RgbaImage> {
+        let timeout = if displayed_after.is_some() {
+            FRESH_FRAME_WAIT
+        } else {
+            Duration::from_secs(3)
+        };
+        tokio::time::timeout(timeout, async {
+            loop {
+                // Subscribe before inspecting the buffer so a callback between
+                // the check and the await cannot be missed.
+                let notified = self.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if let Some(image) = self.image(displayed_after) {
+                    return image;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .map_err(|_| XCapError::capture_failed("timeout waiting for a matching stream frame"))
+    }
+}
+
+fn complete_frame_display_time(sample: &cm::SampleBuf) -> Option<u64> {
+    let attaches = sample.attaches(false)?.iter().next()?;
+    let status = attaches
+        .get(sc::FrameInfo::status().as_cf())?
+        .try_as_number()?
+        .to_i64()?;
+    if status != sc::FrameStatus::Complete as i64 {
+        return None;
+    }
+    let time = attaches
+        .get(sc::FrameInfo::display_time().as_cf())?
+        .try_as_number()?
+        .to_i64()?;
+    u64::try_from(time).ok().filter(|&time| time != 0)
+}
+
 // ── Frame receiver (ObjC callback) ─────────────────────────────────
 
 #[repr(C)]
 struct FrameReceiverInner {
-    latest_frame: Arc<Mutex<Option<RgbaImage>>>,
-    frame_notify: Arc<tokio::sync::Notify>,
+    latch: Arc<FrameLatch>,
     /// When set, the receiver runs in *push* mode: every delivered frame is
     /// forwarded to this channel (newest dropped on backpressure) instead of
-    /// latching `latest_frame`. Used by the high-fps HD capture stream so a
+    /// latching the latest frame. Used by the high-fps HD capture stream so a
     /// recorder can consume every frame. `None` = the default latch mode used
     /// by the persistent screenshot stream.
     frame_tx: Option<tokio::sync::mpsc::Sender<RgbaImage>>,
@@ -127,10 +206,7 @@ impl OutputImpl for FrameReceiver {
             return;
         }
         // Latch mode (default): keep only the latest frame + wake waiters.
-        if let Ok(mut guard) = inner.latest_frame.lock() {
-            *guard = Some(image);
-        }
-        inner.frame_notify.notify_waiters();
+        inner.latch.publish(image, complete_frame_display_time(sample_buf));
     }
 }
 
@@ -196,8 +272,7 @@ struct MonitorStream {
     _stream: arc::R<sc::Stream>,
     _output: arc::R<FrameReceiver>,
     _queue: arc::R<dispatch::Queue>,
-    latest_frame: Arc<Mutex<Option<RgbaImage>>>,
-    frame_notify: Arc<tokio::sync::Notify>,
+    latch: Arc<FrameLatch>,
     /// Shared with the FrameReceiver callback; see `FrameReceiverInner::frame_seq`.
     frame_seq: Arc<AtomicU64>,
     width: u32,
@@ -216,13 +291,11 @@ impl MonitorStream {
         excluded_window_ids: &[u32],
         frame_tx: Option<tokio::sync::mpsc::Sender<RgbaImage>>,
     ) -> XCapResult<Self> {
-        let latest_frame = Arc::new(Mutex::new(None));
-        let frame_notify = Arc::new(tokio::sync::Notify::new());
+        let latch = Arc::new(FrameLatch::default());
         let frame_seq = Arc::new(AtomicU64::new(0));
 
         let inner = FrameReceiverInner {
-            latest_frame: latest_frame.clone(),
-            frame_notify: frame_notify.clone(),
+            latch: latch.clone(),
             frame_seq: frame_seq.clone(),
             frame_tx,
         };
@@ -288,8 +361,7 @@ impl MonitorStream {
             _stream: stream,
             _output: output,
             _queue: queue,
-            latest_frame,
-            frame_notify,
+            latch,
             frame_seq,
             width,
             height,
@@ -298,7 +370,7 @@ impl MonitorStream {
     }
 
     fn latest_frame(&self) -> Option<RgbaImage> {
-        self.latest_frame.lock().ok()?.clone()
+        self.latch.image(None)
     }
 
     /// Monotonic count of screen callbacks the OS has delivered. See
@@ -398,130 +470,50 @@ fn take_entries<K, V>(entries: &Mutex<HashMap<K, V>>) -> Option<HashMap<K, V>> {
 }
 
 impl StreamManager {
-    /// Get the latest frame for a monitor, creating the stream if needed.
-    ///
-    /// On first call for a monitor, creates a persistent SCStream and waits
-    /// up to 3s for the first frame. Subsequent calls return the latest
-    /// buffered frame immediately.
-    ///
-    /// Exclusion changes create a new stream with its own empty frame buffer.
-    /// An in-place filter update completing does not prove the latched image
-    /// was captured with that filter; returning it can expose an excluded window.
-    pub async fn capture(
+    /// Get a frame from a stream with the requested resolution and exclusions.
+    /// Replacing the stream also replaces its latch so late callbacks cannot
+    /// publish a frame captured with a previous filter.
+    async fn capture(
         monitor_id: u32,
         width: u32,
         height: u32,
         excluded_window_ids: &[u32],
+        displayed_after: Option<u64>,
     ) -> XCapResult<RgbaImage> {
         let mut sorted_input = excluded_window_ids.to_vec();
         sorted_input.sort_unstable();
 
-        // Phase 1 — classify under the lock, cloning only cheap handles.
-        //
-        // No ScreenCaptureKit call may run while the map lock is held: SCK
-        // completion handlers can silently never fire, and a wedged call
-        // holding this lock freezes every capture path in the process
-        // (observed in production as the desktop capture loop going silent
-        // whenever the window-exclusion set changed on an unresponsive
-        // daemon).
-        enum Plan {
-            /// No usable stream — create or recreate below.
-            Create,
-            /// Stream matches but has no frame latched yet.
-            Wait(Arc<tokio::sync::Notify>, Arc<Mutex<Option<RgbaImage>>>),
-            /// Stream matches and a frame is latched.
-            Done(RgbaImage),
-        }
-
-        let plan = {
+        let matching_latch = || {
             let streams = MANAGER
                 .streams
                 .lock()
                 .map_err(|_| XCapError::capture_failed("stream manager lock poisoned"))?;
-            match streams.get(&monitor_id) {
-                None => Plan::Create,
-                Some(ms) if ms.width != width || ms.height != height => {
-                    // Resolution changed — must fully recreate
-                    debug!(
-                        "resolution changed for display {}, recreating stream",
-                        monitor_id
-                    );
-                    Plan::Create
-                }
-                Some(ms) if ms.excluded_window_ids == sorted_input => match ms.latest_frame() {
-                    Some(frame) => Plan::Done(frame),
-                    None => Plan::Wait(ms.frame_notify.clone(), ms.latest_frame.clone()),
-                },
-                // Never relabel an existing buffer with new exclusions. A
-                // fresh stream keeps late callbacks from the old filter in
-                // that old stream's buffer, even while teardown completes.
-                Some(_) => Plan::Create,
-            }
-        };
-
-        match plan {
-            Plan::Done(frame) => return Ok(frame),
-            Plan::Wait(notify, latest) => return Self::wait_for_frame(notify, latest).await,
-            Plan::Create => {}
-        }
-
-        // Slow path: create or recreate stream
-        Self::create_stream(monitor_id, width, height, excluded_window_ids)?;
-
-        // Wait for first frame. Guard scope ends before the await
-        // (clippy: await_holding_lock).
-        let handles = {
-            let streams = MANAGER
-                .streams
-                .lock()
-                .map_err(|_| XCapError::capture_failed("stream manager lock poisoned"))?;
-            streams
+            Ok::<_, XCapError>(streams
                 .get(&monitor_id)
                 .filter(|ms| {
                     ms.width == width
                         && ms.height == height
                         && ms.excluded_window_ids == sorted_input
                 })
-                .map(|ms| (ms.frame_notify.clone(), ms.latest_frame.clone()))
+                .map(|ms| ms.latch.clone()))
         };
-        match handles {
-            Some((notify, latest)) => Self::wait_for_frame(notify, latest).await,
-            None => Err(XCapError::capture_failed(
-                "stream disappeared or changed exclusions after creation",
-            )),
-        }
-    }
 
-    async fn wait_for_frame(
-        notify: Arc<tokio::sync::Notify>,
-        latest: Arc<Mutex<Option<RgbaImage>>>,
-    ) -> XCapResult<RgbaImage> {
-        // Check if frame is already available
-        if let Some(frame) = latest.lock().ok().and_then(|g| g.clone()) {
-            return Ok(frame);
-        }
-
-        tokio::select! {
-            _ = async {
-                loop {
-                    notify.notified().await;
-                    if latest.lock().ok().map(|g| g.is_some()).unwrap_or(false) {
-                        break;
-                    }
-                }
-            } => {},
-            _ = tokio::time::sleep(Duration::from_secs(3)) => {
-                return Err(XCapError::capture_failed(
-                    "timeout waiting for first stream frame"
-                ));
+        // ScreenCaptureKit operations and frame waits must run outside the
+        // manager lock, so a stalled display cannot block other displays.
+        let latch = match matching_latch()? {
+            Some(latch) => latch,
+            None => {
+                Self::create_stream(monitor_id, width, height, excluded_window_ids)?;
+                matching_latch()?.ok_or_else(|| XCapError::capture_failed(
+                    "stream disappeared or changed configuration after creation",
+                ))?
             }
+        };
+        let image = latch.wait(displayed_after).await?;
+        if !matching_latch()?.is_some_and(|current| Arc::ptr_eq(&current, &latch)) {
+            return Err(XCapError::capture_failed("stream replaced during capture"));
         }
-
-        latest
-            .lock()
-            .ok()
-            .and_then(|g| g.clone())
-            .ok_or_else(|| XCapError::capture_failed("no frame after wait"))
+        Ok(image)
     }
 
     fn create_stream(
@@ -569,7 +561,7 @@ impl StreamManager {
             &content,
             width,
             height,
-            2,
+            SCREENSHOT_STREAM_FPS,
             excluded_window_ids,
             None, // latch mode — the persistent screenshot stream
         )?;
@@ -632,16 +624,31 @@ impl StreamManager {
 /// Subsequent calls return the latest buffered frame immediately.
 ///
 /// `excluded_window_ids` — SCK window IDs to exclude from the capture.
-/// If the exclusion list changes, the content filter is updated in-place
-/// on the running stream (no teardown). The stream is only recreated
-/// when the resolution changes.
+/// Changes to exclusions or resolution recreate the stream.
 pub async fn capture_monitor_persistent(
     monitor_id: u32,
     width: u32,
     height: u32,
     excluded_window_ids: &[u32],
 ) -> XCapResult<RgbaImage> {
-    StreamManager::capture(monitor_id, width, height, excluded_window_ids).await
+    StreamManager::capture(monitor_id, width, height, excluded_window_ids, None).await
+}
+
+pub(crate) async fn capture_monitor_persistent_after(
+    monitor_id: u32,
+    width: u32,
+    height: u32,
+    excluded_window_ids: &[u32],
+    displayed_after: u64,
+) -> XCapResult<RgbaImage> {
+    StreamManager::capture(
+        monitor_id,
+        width,
+        height,
+        excluded_window_ids,
+        Some(displayed_after),
+    )
+    .await
 }
 
 /// Stop the persistent stream for a monitor (e.g. for DRM pause).
@@ -782,6 +789,35 @@ mod stream_manager_regression_tests {
     use std::sync::Barrier;
     use std::thread;
     use std::time::{Duration, Instant};
+
+    #[tokio::test]
+    async fn fresh_wait_ignores_delayed_old_frames_and_missing_timestamps() {
+        let latch = FrameLatch::default();
+        let cached = RgbaImage::new(2, 2);
+        let fresh = RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255]));
+        latch.publish(cached.clone(), Some(99));
+        let waiting = latch.wait(Some(100));
+        tokio::pin!(waiting);
+
+        for time in [Some(98), Some(100), None] {
+            tokio::select! {
+                biased;
+                _ = &mut waiting => panic!("returned pixels without a fresh timestamp"),
+                _ = tokio::task::yield_now() => {}
+            }
+            latch.publish(cached.clone(), time);
+        }
+        assert_eq!(latch.image(None), Some(cached));
+        latch.publish(fresh.clone(), Some(101));
+        assert_eq!(waiting.await.unwrap(), fresh);
+    }
+
+    #[tokio::test]
+    async fn fresh_wait_times_out_when_only_old_pixels_are_available() {
+        let latch = FrameLatch::default();
+        latch.publish(RgbaImage::new(2, 2), Some(99));
+        assert!(latch.wait(Some(100)).await.is_err());
+    }
 
     #[test]
     fn hd_push_channel_applies_backpressure_before_frame_conversion() {

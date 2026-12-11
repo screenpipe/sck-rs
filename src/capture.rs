@@ -4,7 +4,7 @@
 
 //! Core capture functionality using ScreenCaptureKit via cidre
 
-use cidre::{api, cv, ns, sc};
+use cidre::{api, cm, cv, ns, sc};
 use image::RgbaImage;
 use once_cell::sync::Lazy;
 use std::panic;
@@ -1038,7 +1038,7 @@ pub fn capture_monitor_sync(
 }
 
 /// Capture after the request rather than returning an older latched frame.
-/// Uses the same bounded worker and exclusion-aware one-shot path as recovery.
+/// Waits for a new persistent-stream frame, with an exclusion-aware one-shot fallback.
 /// On pre-14 macOS, restart the filtered stream to obtain a fresh first frame.
 pub fn capture_monitor_fresh_sync(
     monitor_id: u32,
@@ -1046,21 +1046,39 @@ pub fn capture_monitor_fresh_sync(
     height: u32,
     excluded_window_ids: &[u32],
 ) -> XCapResult<RgbaImage> {
+    // Record the boundary before dispatching the worker. A delayed callback can
+    // still contain pixels displayed before this request.
+    let requested_at =
+        cm::Clock::convert_host_time_to_sys_units(cm::Clock::host_time_clock().time());
     let ids = excluded_window_ids.to_vec();
-    run_bounded(
-        "monitor-fresh-capture",
-        Duration::from_secs(60),
-        move || {
-            if api::macos_available("14.0") {
-                block_on(capture_monitor_oneshot(monitor_id, width, height, &ids))
-            } else {
-                crate::stream_manager::invalidate_monitor_stream(monitor_id);
-                block_on(crate::stream_manager::capture_monitor_persistent(
-                    monitor_id, width, height, &ids,
-                ))
-            }
-        },
-    )?
+    run_bounded("monitor-fresh-capture", Duration::from_secs(60), move || {
+        if api::macos_available("14.0") {
+            block_on(async {
+                match crate::stream_manager::capture_monitor_persistent_after(
+                    monitor_id,
+                    width,
+                    height,
+                    &ids,
+                    requested_at,
+                )
+                .await
+                {
+                    Ok(image) => Ok(image),
+                    Err(error) => {
+                        debug!(
+                            "fresh persistent capture failed for display {monitor_id}, falling back to one-shot: {error}"
+                        );
+                        capture_monitor_oneshot(monitor_id, width, height, &ids).await
+                    }
+                }
+            })
+        } else {
+            crate::stream_manager::invalidate_monitor_stream(monitor_id);
+            block_on(crate::stream_manager::capture_monitor_persistent(
+                monitor_id, width, height, &ids,
+            ))
+        }
+    })?
 }
 
 /// Async version of monitor capture.
