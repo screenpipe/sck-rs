@@ -236,8 +236,8 @@ impl Monitor {
     /// metadata describes a new surface. It does not raise the persistent
     /// stream's frame rate. `max_width == 0` keeps the native dimensions.
     ///
-    /// macOS 14+ uses ScreenshotManager; older versions recreate the filtered
-    /// stream. Errors are returned rather than serving an older cached frame.
+    /// macOS 14+ waits for a new stream frame and falls back to ScreenshotManager
+    /// after a short deadline. Older versions recreate the filtered stream.
     pub fn capture_image_fresh_scaled_excluding(
         &self,
         max_width: u32,
